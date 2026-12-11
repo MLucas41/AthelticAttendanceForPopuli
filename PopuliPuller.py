@@ -19,11 +19,17 @@ import requests
 import os
 import time
 import json
+from datetime import datetime
 from dotenv import load_dotenv
 from functools import lru_cache
 from pathlib import Path
 
 load_dotenv()  # Load the API key from the .env file into environment variables
+
+
+def log(message):
+    """Print a timestamped progress line to the console, so you can follow what the program is doing."""
+    print(f"[{datetime.now():%H:%M:%S}] {message}", flush=True)
 
 # ---------------------------------------------------------------------------
 # Configuration
@@ -99,6 +105,7 @@ def _get(endpoint, **kwargs):
               so callers use json={...})
     Raises requests.HTTPError on a bad status code.
     """
+    log(f"  Populi (live, read-only): GET {endpoint}")
     response = requests.get(url + endpoint, headers=headers, timeout=30, **kwargs)
     response.raise_for_status()
     time.sleep(1.3)  # small pause between calls to stay under Populi's rate limit
@@ -123,6 +130,7 @@ def _get_term_offering_ids(term_id):
     """
     ids = set()
     page = 1
+    log(f"Downloading the course list for term {term_id} (once per run)...")
 
     while True:
         result = _get(f"academicterms/{term_id}/courseofferings", json={"page": page})
@@ -138,6 +146,7 @@ def _get_term_offering_ids(term_id):
                 "other_emails": rd.get("other_faculty_email_addresses")
             }
         if not result.get("has_more", False):  # last page reached
+            log(f"Course list done: {len(ids)} course sections in {page} page(s)")
             return frozenset(ids)
         page += 1
 
@@ -170,6 +179,7 @@ def _get_course_meetings(offering_id):
     """
     key = str(offering_id)  # JSON file keys are always strings
     if key not in _meetings_cache:
+        log(f"  Course {offering_id} is not cached yet, fetching its name and meeting times")
         # Two requests per new course: one for the name, one for the meeting times
         name = _get(f"courseofferings/{offering_id}")["catalog_courses"][0]["name"]
         meetings = _get(f"courseofferings/{offering_id}/meetingtimes").get("data", [])
@@ -208,9 +218,12 @@ def GetTermScheduleFromPopuliID(populi_id, term_id):
         offering_id, name, days (e.g. ['mo','we','fr']), start, end (e.g. '10:30AM')
     A course meeting at two different times appears as two entries.
     """
+    log(f"Loading schedule for person {populi_id}...")
     schedule = []
-    for offering_id in _get_student_offering_ids(populi_id, term_id):
+    offering_ids = _get_student_offering_ids(populi_id, term_id)
+    for offering_id in offering_ids:
         schedule.extend(_get_course_meetings(offering_id))
+    log(f"  Person {populi_id}: {len(offering_ids)} course(s) this term")
     return schedule
 
 
@@ -227,6 +240,7 @@ def getTermID(termName):
     request fails.
     """
 
+    log(f"Looking up the term ID for '{termName}'...")
     if(termName == "Current Term"):
         response = requests.get(f"{url}academicterms/current", headers=headers)
         time.sleep(1.3)

@@ -27,10 +27,29 @@ from urllib.parse import quote
 
 import ConflictEmailGenerator as core
 import FormImport
+import attendanceUpdater as attendance
+from PopuliPuller import log
 
 _Base = tk.Tk
 
 FMT = "%Y-%m-%d %H:%M"   # manual date entry, 24-hour, e.g. 2026-10-23 13:00
+
+# Trips longer than this ask for confirmation first: a mistyped date range can
+# mean hundreds of Populi requests.
+MAX_TRIP_DAYS = 7
+
+# What the main button does with the emails. Only one can be picked, so the
+# confirmation always matches what actually happens.
+EMAIL_MODES = {
+    "drafts": "Create drafts only",
+    "luke": "Send to Luke (test)",
+    "profs": "Send to professors",
+}
+EMAIL_BUTTON_TEXT = {
+    "drafts": "create drafts in Outlook",
+    "luke": "send emails to Luke",
+    "profs": "send emails to professors",
+}
 
 
 class App(_Base):
@@ -44,14 +63,21 @@ class App(_Base):
         self.players = []    # Player objects (with schedules) from the last Generate
         self.window = None   # (start, end) that the last Generate used
         self._players_win = None
-        self.sendtoProfeesors = tk.BooleanVar(master=self, value=False)
-        self.sendToLuke = tk.BooleanVar(master=self, value=False)
+        self.email_mode = tk.StringVar(master=self, value="drafts")   # a key of EMAIL_MODES
+        self.updateAttendance = tk.BooleanVar(master=self, value=False)
+        self._attendance_win = None
 
         self._build_file_box()        # row 0
         self._build_manual_form()     # row 1
 
-        self.status = ttk.Label(self, text="Load a trip file, or pick a team and dates.", padding=(10, 0))
-        self.status.grid(row=2, column=0, sticky="w")
+        status_row = ttk.Frame(self, padding=(10, 0))
+        status_row.grid(row=2, column=0, sticky="ew")
+        status_row.columnconfigure(0, weight=1)
+        self.status = ttk.Label(status_row, text="Load a trip file, or pick a team and dates.")
+        self.status.grid(row=0, column=0, sticky="w")
+        # Fills as each player's schedule loads during Generate
+        self.bar = ttk.Progressbar(status_row, mode="determinate", length=260)
+        self.bar.grid(row=0, column=1, sticky="e")
 
         body = ttk.Frame(self, padding=10)
         body.grid(row=3, column=0, sticky="nsew")
@@ -104,38 +130,45 @@ class App(_Base):
         self.go.grid(row=3, column=1, sticky="e", pady=5)
 
     def _build_action_bar(self):
+        """Bottom of the window: review buttons on the left, the finishing step on the right."""
         bar = ttk.Frame(self, padding=(10, 0, 10, 10))
         bar.grid(row=4, column=0, sticky="ew")
-        bar.columnconfigure(0, weight=1)
+        bar.columnconfigure(1, weight=1)
 
-        # The two send options. Both start unchecked (drafts only).
-        checks = ttk.Frame(bar)
-        checks.grid(row=0, column=0, sticky="w")
-        self.luke_check = ttk.Checkbutton(checks, text="Send Emails to Luke?", variable=self.sendToLuke)
-        self.luke_check.grid(row=0, column=0, padx=(0, 15))
-        self.prof_check = ttk.Checkbutton(checks, text="Send Emails to Profs?", variable=self.sendtoProfeesors)
-        self.prof_check.grid(row=0, column=1)
-        for cb in (self.luke_check, self.prof_check):
-            cb.state(["!selected", "!alternate"])
+        # Looking things over before finishing
+        review = ttk.LabelFrame(bar, text="Review", padding=8)
+        review.grid(row=0, column=0, sticky="nsw")
+        self.players_btn = ttk.Button(review, text="View players", command=self.show_players)
+        self.players_btn.grid(row=0, column=0, sticky="ew", pady=(0, 5))
+        self.open_btn = ttk.Button(review, text="Open selected in mail app", command=self.open_mail)
+        self.open_btn.grid(row=1, column=0, sticky="ew")
 
-        buttons = ttk.Frame(bar)
-        buttons.grid(row=0, column=1, sticky="e")
-        self.players_btn = ttk.Button(buttons, text="View players", command=self.show_players)
-        self.players_btn.grid(row=0, column=0, padx=(0, 5))
-        self.open_btn = ttk.Button(buttons, text="Open selected in mail app", command=self.open_mail)
-        self.open_btn.grid(row=0, column=1, padx=(0, 5))
-        # Each button gets its own name so create_drafts disables the right one
-        self.draft_btn = ttk.Button(
-            buttons, text="Send Emails / Create all drafts in Outlook", command=self.create_drafts
+        # Finishing, in the order it happens: attendance first, then the emails
+        finish = ttk.LabelFrame(bar, text="Finish", padding=8)
+        finish.grid(row=0, column=2, sticky="nse")
+        self.attendance_check = ttk.Checkbutton(
+            finish, text="1. Update attendance in Populi (sandbox) first",
+            variable=self.updateAttendance, command=self._update_main_button,
         )
-        self.draft_btn.grid(row=0, column=2)
+        self.attendance_check.grid(row=0, column=0, columnspan=3, sticky="w")
+        self.attendance_check.state(["!alternate"])   # start as a plain unchecked box
+        ttk.Label(finish, text="2. Emails:").grid(row=1, column=0, columnspan=3, sticky="w", pady=(6, 0))
+        for i, (mode, text) in enumerate(EMAIL_MODES.items()):
+            ttk.Radiobutton(
+                finish, text=text, value=mode, variable=self.email_mode, command=self._update_main_button,
+            ).grid(row=2, column=i, sticky="w", padx=(0, 12))
+        self.draft_btn = ttk.Button(finish, command=self.create_drafts)
+        self.draft_btn.grid(row=3, column=0, columnspan=3, sticky="e", pady=(8, 0))
+        self._update_main_button()
 
-        tests = ttk.Frame(bar)
-        tests.grid(row=1, column=0, columnspan=2, sticky="w", pady=(8, 0))
-        self.test_save_btn = ttk.Button(tests, text="Test draft saving", command=self._test_draft_saving)
-        self.test_save_btn.grid(row=0, column=0, padx=(0, 5))
-        self.test_count_btn = ttk.Button(tests, text="Test draft count", command=core._testDraftCount)
-        self.test_count_btn.grid(row=0, column=1)
+    def _update_main_button(self):
+        """Label the main button with exactly what it will do."""
+        action = EMAIL_BUTTON_TEXT[self.email_mode.get()]
+        if self.updateAttendance.get():
+            text = f"Update attendance, then {action}"
+        else:
+            text = action[0].upper() + action[1:]
+        self.draft_btn.config(text=text)
 
     # --- loading the trip file --------------------------------------------
 
@@ -202,64 +235,117 @@ class App(_Base):
 
     # --- actions -----------------------------------------------------------
 
-    def _open_classic_outlook(self):
-
-        core._openApp("Outlook.Application")
-
-        return
-
-    def _test_draft_saving(self):
-        if messagebox.askyesno(
-            "Test Drafts",
-            "Do you want to test whether drafts can save?"
-        ):
-            core.subsequentAccessTest()
-            core._test_draft_saving()
-            return
-        return
-
     def create_drafts(self):
+        """Main button. If the attendance box is checked, attendance is updated first,
+        because the emails tell professors it already has been."""
+        if not self.updateAttendance.get():
+            self._create_drafts_now()
+            return
+        if not self.players or not self.window:
+            messagebox.showinfo("Generate first", "Click Generate drafts first, so the missed classes are known.")
+            return
+        if self._attendance_win is not None and self._attendance_win.winfo_exists():
+            self._attendance_win.lift()
+            return
+        courses, predicted = self._attendance_inputs()
+        log(f"Attendance: checking {len(set(courses))} course enrollment(s); "
+            f"weekly schedule predicts {len(predicted)} missed session(s)")
+        self._attendance_win = AttendanceWindow(
+            self, courses, self.window, predicted, on_continue=self._create_drafts_now
+        )
 
-        with_email = sum(1 for d in self.drafts if d["to"])
+    def _attendance_inputs(self):
+        """What attendanceUpdater needs: every course each traveling player is in,
+        and the sessions the weekly schedule predicts they miss (a cross-check).
 
-        if(self.sendToLuke.get()):
-            s=f"This will send {with_email} email to Luke\nDo you wish to proceed?"
-            msg = f"Sent {with_email} emails to Luke."
-        else:
-            if(self.sendtoProfeesors.get()):
-                s=f"This will send {with_email} emails to various professors\nAre you aboslutely sure you wish to proceed?"
-                msg = f"Sent {with_email} emails to Professors."
-            else:
-                s=f"This will create {with_email} drafts in outlook"
+        Left out, as in the emails: courses in core.SKIP_COURSES (Chapel) and
+        courses with no listed meeting time.
+        """
+        start, end = self.window
+        courses, predicted = [], []
+        for p in self.players:
+            for c in p.courses:
+                if not c.has_meetings or c.name.lower() in core.SKIP_COURSES:
+                    continue
+                courses.append(attendance.StudentCourse(
+                    str(p.populi_id), p.full_name, int(c.offering_id), c.name
+                ))
+                for s, _e in c.missed_between(start, end):
+                    predicted.append(attendance.MissedSession(
+                        str(p.populi_id), p.full_name, int(c.offering_id), c.name, s
+                    ))
+        return courses, predicted
 
+    def _create_drafts_now(self):
+        """The email step: create drafts, or send to Luke or to professors, per the chosen option."""
         if not self.drafts:
+            log("Emails: no drafts to create (click Generate drafts first)")
+            return
+        mode = self.email_mode.get()
+        with_email = sum(1 for d in self.drafts if d["to"])
+        no_email = len(self.drafts) - with_email
+
+        question = {
+            "drafts": f"This will create {with_email} draft(s) in Outlook.",
+            "luke": f"This will SEND {with_email} email(s) to Luke (test).\nDo you wish to proceed?",
+            "profs": f"This will SEND {with_email} email(s) to professors.\nAre you absolutely sure you wish to proceed?",
+        }[mode]
+        if no_email:
+            question += f"\n\n{no_email} have no professor email and will be skipped."
+        if not messagebox.askyesno("Send / Create", question):
+            log("Emails: cancelled")
             return
 
-        if not messagebox.askyesno(
-            "Send / Create",
-            s + f"\n{len(self.drafts) - with_email} have no professor email and will be skipped."
-        ):
-            return
+        log(f"Emails: {EMAIL_MODES[mode].lower()} for {with_email} draft(s)...")
         try:
-            created, skipped = core.create_outlook_drafts(self.drafts, send=self.sendtoProfeesors.get(), sendtoLuke=self.sendToLuke.get())
+            created, skipped = core.create_outlook_drafts(
+                self.drafts, send=(mode == "profs"), sendtoLuke=(mode == "luke")
+            )
         except Exception as e:
+            log(f"Emails: Outlook error: {e}")
             messagebox.showerror("Outlook error", str(e))
             return
         self.draft_btn.config(state="disabled")   # prevents accidental duplicates; re-enabled on next Generate
-        if(self.sendToLuke.get() == False and self.sendtoProfeesors.get() == False):
-            msg = f"Created {created} drafts in Outlook."
+
+        msg = {
+            "drafts": f"Created {created} drafts in Outlook.",
+            "luke": f"Sent {created} emails to Luke.",
+            "profs": f"Sent {created} emails to professors.",
+        }[mode]
+        log(f"Emails: {msg}")
         if skipped:
             msg += "\n\nNo email found for:\n" + "\n".join(skipped)
         messagebox.showinfo("Done", msg)
+
+    def _confirm_trip_length(self, start, end):
+        """Ask before loading a trip longer than MAX_TRIP_DAYS (likely a mistyped date)."""
+        days = (end - start).total_seconds() / 86400
+        if days <= MAX_TRIP_DAYS:
+            return True
+        log(f"Long trip: {days:.1f} days, asking for confirmation")
+        ok = messagebox.askyesno(
+            "Long trip",
+            f"This trip is {days:.1f} days long:\n"
+            f"{start:%a %b %d, %Y} to {end:%a %b %d, %Y}\n\n"
+            f"Trips are usually {MAX_TRIP_DAYS} days or less, and a long range can mean "
+            f"hundreds of Populi requests.\n\nAre these dates correct?",
+            icon="warning",
+        )
+        log("Long trip: confirmed" if ok else "Long trip: cancelled")
+        return ok
 
     # --- generating drafts ------------------------------------------------
 
     def generate(self):
         if self.trip:
             trip = self.trip
+            if not self._confirm_trip_length(trip.start, trip.end):
+                return
+            log(f"Generate: trip from file, {len(trip.players)} players, "
+                f"{trip.start:%a %b %d %H:%M} to {trip.end:%a %b %d %H:%M}")
 
             def job():
-                drafts = core.generate_drafts_for_trip(trip)
+                drafts = core.generate_drafts_for_trip(trip, progress=self._load_progress)
                 # Schedules are cached by now, so this second call is instant
                 return drafts, core.load_players_from_trip(trip), (trip.start, trip.end)
 
@@ -278,8 +364,12 @@ class App(_Base):
             if not team:
                 messagebox.showerror("No team", "Pick a team, or load a trip file.")
                 return
+            if not self._confirm_trip_length(start, end):
+                return
+            log(f"Generate: {team}, {start:%a %b %d %H:%M} to {end:%a %b %d %H:%M}")
+
             def job():
-                drafts = core.generate_drafts_for_players(team, start, end)
+                drafts = core.generate_drafts_for_players(team, start, end, progress=self._load_progress)
                 return drafts, core.load_players(team), (start, end)
 
             msg = "Loading schedules from Populi (the first run for a team is slow)..."
@@ -287,8 +377,19 @@ class App(_Base):
         self.players, self.window = [], None      # don't show old results if this run fails
         self.go.config(state="disabled")
         self.status.config(text=msg)
+        self.bar.config(value=0, maximum=1)
         # Run the slow Populi calls off the UI thread so the window doesn't freeze
         threading.Thread(target=self._work, args=(job,), daemon=True).start()
+
+    def _load_progress(self, done, total):
+        """Called from the background thread after each player's schedule loads."""
+        def show():
+            self.bar.config(maximum=total, value=done)
+            if done < total:
+                self.status.config(text=f"Loading schedules from Populi: {done} of {total} players...")
+            else:
+                self.status.config(text="Schedules loaded. Matching classes and building emails...")
+        self.after(0, show)
 
     def _work(self, job):
         try:
@@ -299,10 +400,16 @@ class App(_Base):
     def _done(self, result, error):
         self.go.config(state="normal")
         if error:
+            log(f"Generate: failed: {error}")
+            self.bar.config(value=0)
             self.status.config(text="Failed.")
             messagebox.showerror("Error", str(error))
             return
         drafts, self.players, self.window = result
+        self.bar.config(maximum=1, value=1)   # full: done
+        no_email = sum(1 for d in drafts if not d["to"])
+        log(f"Generate: done. {len(self.players)} players, {len(drafts)} draft(s)"
+            + (f", {no_email} with no professor email" if no_email else ""))
         self.drafts = drafts
         self.draft_btn.config(state="normal")     # a fresh set of drafts can be created again
         self.listbox.delete(0, tk.END)
@@ -414,6 +521,172 @@ class PlayersWindow(tk.Toplevel):
         if extra:
             lines += ["", "No meeting time listed (check manually):"] + [f"  {n}" for n in extra]
         self.detail.insert(tk.END, "\n".join(lines))
+
+
+class AttendanceWindow(tk.Toplevel):
+    """Preview, update and confirm attendance for every missed session.
+
+    1. Opens and looks up each session in Populi (reads only) to show a preview.
+    2. "Mark excused in Populi" writes the changes, then reads them back to confirm.
+    3. "Continue to emails" goes on to the normal draft/send step.
+    """
+
+    COLORS = {"Confirmed": "#d8f0d8", "Already excused": "#d8f0d8", "Not confirmed": "#fbe8c8",
+              "Failed": "#f6d0d0", "Skipped": "#eeeeee", "Check manually": "#fff3b0"}
+
+    def __init__(self, parent, courses, window, predicted, on_continue):
+        super().__init__(parent)
+        self.title("Update attendance (Populi sandbox)")
+        self.on_continue = on_continue
+        self.updates = []
+
+        top = ttk.Frame(self, padding=10)
+        top.grid(row=0, column=0, sticky="ew")
+        top.columnconfigure(0, weight=1)
+        self.status = ttk.Label(top, text="Looking up sessions in Populi...")
+        self.status.grid(row=0, column=0, sticky="w")
+        self.bar = ttk.Progressbar(top, mode="determinate", length=260)
+        self.bar.grid(row=0, column=1, sticky="e")
+
+        cols = (("student", "Student", 150), ("course", "Course", 250), ("session", "Session", 150),
+                ("before", "Before", 70), ("result", "Result", 100), ("detail", "Detail", 380))
+        self.tree = ttk.Treeview(self, columns=[c[0] for c in cols], show="headings", height=14)
+        for key, text, width in cols:
+            self.tree.heading(key, text=text)
+            # Only the Detail column grows when the window is widened
+            self.tree.column(key, width=width, anchor="w", stretch=(key == "detail"))
+        for result, color in self.COLORS.items():
+            self.tree.tag_configure(result, background=color)
+        self.tree.grid(row=1, column=0, sticky="nsew", padx=10)
+        self.tree.bind("<<TreeviewSelect>>", self._show_detail)
+        self.columnconfigure(0, weight=1)
+        self.rowconfigure(1, weight=1)
+
+        # Full text of the selected row, for details too long for the column
+        self.detail = tk.Text(self, height=3, wrap="word", state="disabled")
+        self.detail.grid(row=2, column=0, sticky="ew", padx=10, pady=(8, 0))
+
+        bar = ttk.Frame(self, padding=10)
+        bar.grid(row=3, column=0, sticky="e")
+        self.update_btn = ttk.Button(bar, text="Mark excused in Populi", command=self._apply, state="disabled")
+        self.update_btn.grid(row=0, column=0, padx=(0, 5))
+        self.export_btn = ttk.Button(bar, text="Export report...", command=self._export, state="disabled")
+        self.export_btn.grid(row=0, column=1, padx=(0, 5))
+        self.continue_btn = ttk.Button(bar, text="Continue to emails", command=self._continue, state="disabled")
+        self.continue_btn.grid(row=0, column=2, padx=(0, 5))
+        ttk.Button(bar, text="Close", command=self.destroy).grid(row=0, column=3)
+
+        if not courses:
+            self.status.config(text="None of these players have scheduled courses, so there is nothing to update.")
+            self.continue_btn.config(state="normal")
+            return
+        start, end = window
+        self._run(lambda: attendance.plan_updates(courses, start, end, predicted, progress=self._progress),
+                  self._planned)
+
+    # --- background work ---------------------------------------------------
+
+    def _run(self, job, done):
+        """Run a slow Populi job off the UI thread, then call done(result, error) on it."""
+        def work():
+            try:
+                result, error = job(), None
+            except Exception as e:
+                result, error = None, e
+            self.after(0, lambda: self.winfo_exists() and done(result, error))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _progress(self, text, done=None, total=None):
+        """Called from the background job: log the step, update the status line and the bar."""
+        log(f"Attendance: {text}")
+
+        def show():
+            if not self.winfo_exists():
+                return
+            self.status.config(text=text)
+            if total:
+                self.bar.config(maximum=total, value=done)
+        try:
+            self.after(0, show)
+        except (tk.TclError, RuntimeError):
+            pass   # window was closed; let the background job finish anyway
+
+    # --- steps ---------------------------------------------------------------
+
+    def _planned(self, updates, error):
+        if error:
+            self.status.config(text="Could not look up sessions.")
+            messagebox.showerror("Populi error", str(error), parent=self)
+            return
+        self.updates = updates
+        self._fill()
+        ready = sum(u.ready for u in updates)
+        self.status.config(text=f"Preview: {attendance.summary(updates)}. Nothing has been changed yet.")
+        self.update_btn.config(text=f"Mark {ready} session(s) excused in Populi",
+                               state="normal" if ready else "disabled")
+        self.export_btn.config(state="normal")
+        if not ready:
+            self.continue_btn.config(state="normal")
+
+    def _apply(self):
+        ready = sum(u.ready for u in self.updates)
+        if not messagebox.askyesno(
+            "Update attendance",
+            f"This will mark {ready} class session(s) as excused in the Populi SANDBOX.\nProceed?",
+            parent=self,
+        ):
+            return
+        self.update_btn.config(state="disabled")
+        self._run(lambda: attendance.apply_updates(self.updates, progress=self._progress), self._applied)
+
+    def _applied(self, updates, error):
+        if error:
+            self.status.config(text="Update stopped.")
+            messagebox.showerror("Populi error", str(error), parent=self)
+        self._fill()
+        if not error:
+            self.status.config(text=f"Done: {attendance.summary(self.updates)}.")
+        self.continue_btn.config(state="normal")
+
+    def _fill(self):
+        self.tree.delete(*self.tree.get_children())
+        # The rows are rebuilt, so the selection is gone; clear its detail text too
+        self.detail.config(state="normal")
+        self.detail.delete("1.0", tk.END)
+        self.detail.config(state="disabled")
+        for u in self.updates:
+            s = u.session
+            self.tree.insert("", "end", tags=(u.result,), values=(
+                s.student_name, s.course_name, f"{s.start:%a %b %d %I:%M %p}",
+                u.before or "none", u.result, u.detail,
+            ))
+
+    def _show_detail(self, _event=None):
+        sel = self.tree.selection()
+        if not sel:
+            return
+        u = self.updates[self.tree.index(sel[0])]
+        s = u.session
+        text = (f"{s.student_name} - {s.course_name} - {s.start:%a %b %d %I:%M %p}\n"
+                f"{u.result}" + (f": {u.detail}" if u.detail else ""))
+        self.detail.config(state="normal")
+        self.detail.delete("1.0", tk.END)
+        self.detail.insert(tk.END, text)
+        self.detail.config(state="disabled")
+
+    def _export(self):
+        path = filedialog.asksaveasfilename(
+            parent=self, title="Save attendance report", defaultextension=".csv",
+            initialfile=f"attendance_report_{datetime.now():%Y-%m-%d_%H%M}.csv",
+            filetypes=[("CSV files", "*.csv")],
+        )
+        if path:
+            attendance.export_report(self.updates, path)
+            self.status.config(text=f"Report saved: {os.path.basename(path)}")
+
+    def _continue(self):
+        self.destroy()
+        self.on_continue()
 
 
 def ensure_outlook_running():

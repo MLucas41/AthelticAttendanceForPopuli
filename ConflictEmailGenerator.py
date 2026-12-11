@@ -18,6 +18,7 @@ Nothing is sent or changed in Populi. The script only reads data and prints draf
 import os
 import csv
 import PopuliPuller
+from PopuliPuller import log
 import win32com.client
 import time as timely
 from dotenv import load_dotenv
@@ -44,27 +45,6 @@ DAY_CODES = {"mo": 0, "tu": 1, "we": 2, "th": 3, "fr": 4, "sa": 5, "su": 6}
 
 _players_by_id = {}   # Populi ID -> Player, so each schedule is downloaded once
 
-def subsequentAccessTest():
-    "The thing the thing"
-
-def _openApp(App):
-    app = win32com.client.Dispatch(app)
-    app.Visible = True
-    print("App opener ran")
-    return
-
-def _testDraftCount():
-    
-    outlook = win32com.client.Dispatch("Outlook.Application")
-
-    namespace = outlook.GetNamespace("MAPI")
-    drafts_folder = namespace.GetDefaultFolder(16)
-    draft_count = drafts_folder.Items.Count
-
-    print(f"Number of Drafts: {draft_count}")
-
-    return
-
 def openSelectedInMailApp(to, subject, body):
     outlook = win32com.client.Dispatch("Outlook.Application")
 
@@ -74,22 +54,6 @@ def openSelectedInMailApp(to, subject, body):
     mail.Body = body
     mail.Save()
     mail.Display()
-
-def _test_draft_saving():
-    outlook = win32com.client.Dispatch("Outlook.Application")
-    print("Outlook version:", outlook.Version)
-    print("Default store:", outlook.Session.DefaultStore.DisplayName)
-
-    mail = outlook.CreateItem(0)
-    mail.To = "lucas.mertlich@gmail.com"
-    mail.Subject = "TEST"
-    mail.Body = "This is to test the functionality of the draft saving"
-    mail.Save()
-
-    print("Saved in folder:", mail.Parent.FolderPath)
-    print("Drafts folder item count:", outlook.Session.GetDefaultFolder(16).Items.Count)  # 16 = Drafts
-
-    mail.Display()   # also pops the message open so you can see it exists
 
 # ---------------------------------------------------------------------------
 # Creates drafts in the outlook app
@@ -144,13 +108,15 @@ def list_teams():
 # ---------------------------------------------------------------------------
 # Gets the team names from the CSV files
 # ---------------------------------------------------------------------------
-def load_players(team):
+def load_players(team, progress=None):
+    """progress: optional function called as progress(players done, total) while schedules load."""
     if team not in _player_cache:
         with open(ROSTER_DIR / f"{team}.csv", newline="", encoding="utf-8-sig") as f:
-            _player_cache[team] = build_players(csv.DictReader(f), TERM_ID)
+            _player_cache[team] = build_players(csv.DictReader(f), TERM_ID, progress)
     return _player_cache[team]
 
-def load_players_from_trip(trip):
+def load_players_from_trip(trip, progress=None):
+    """progress: optional function called as progress(players done, total) while schedules load."""
     players = []
     for entry in trip.players:
         pid = entry["id"]
@@ -160,6 +126,8 @@ def load_players_from_trip(trip):
                 p.courses.append(Course.from_raw(c["name"], c["offering_id"], c["days"], c["start"], c["end"]))
             _players_by_id[pid] = p
         players.append(_players_by_id[pid])
+        if progress:
+            progress(len(players), len(trip.players))
     return players
 
 def display_team(team):
@@ -192,7 +160,7 @@ def team_for_players(player_ids, hint=""):
     matching = [t for t in top if hint and hint.lower() in t.lower()]
     return matching[0] if len(matching) == 1 else None
 
-def generate_drafts_for_trip(trip):
+def generate_drafts_for_trip(trip, progress=None):
     """Drafts for a trip loaded from the Forms export (players come from the file, not a roster CSV).
 
     The team is found by matching the trip's players against the roster CSVs,
@@ -200,11 +168,12 @@ def generate_drafts_for_trip(trip):
     """
     team = team_for_players((p["id"] for p in trip.players), hint=trip.team)
     label = display_team(team) if team else (trip.team or None)
-    return build_drafts(load_players_from_trip(trip), trip.start, trip.end, label)
+    log(f"Team for this trip: {label or 'unknown'}")
+    return build_drafts(load_players_from_trip(trip, progress), trip.start, trip.end, label)
 
-def generate_drafts_for_players(team, trip_start, trip_end):
+def generate_drafts_for_players(team, trip_start, trip_end, progress=None):
     """Drafts for a whole team picked by name (players come from RosterCSVs/<team>.csv)."""
-    return build_drafts(load_players(team), trip_start, trip_end, display_team(team))
+    return build_drafts(load_players(team, progress), trip_start, trip_end, display_team(team))
 
 # ---------------------------------------------------------------------------
 # Generates email drafts based on the professor, rather than the classes
@@ -215,7 +184,10 @@ def build_drafts(players, trip_start, trip_end, team=None):
     players: list of Player objects (already loaded)
     team:    team name for the subject line, or None if unknown (e.g. a Forms trip)
     """
+    log(f"Checking {len(players)} players' schedules against the trip window...")
     conflicts = find_conflicts(players, trip_start, trip_end)
+    log(f"{len(conflicts)} course section(s) have at least one player missing class; "
+        f"grouping them by professor")
     travel = f"travel for {team}" if team else "travel"
 
     # Group the conflicts by professor email
@@ -250,6 +222,7 @@ def build_drafts(players, trip_start, trip_end, team=None):
         })
 
     drafts.sort(key=lambda d: d["course"].lower())
+    log(f"Built {len(drafts)} email draft(s), one per professor")
     return drafts
 
 # ---------------------------------------------------------------------------
@@ -451,15 +424,17 @@ def build_email(course_name, students, trip_start, trip_end, faculty):
 # Loading the roster
 # ---------------------------------------------------------------------------
 
-def build_players(csv_rows, term_id):
+def build_players(csv_rows, term_id, progress=None):
     """Turn roster CSV rows into Player objects with their term schedules filled in.
 
     Makes the Populi API calls (through StudentIDtoSchedule), so this is the
     slow step on the first run. Later runs are faster because meeting times
     are cached on disk.
+    progress: optional function called as progress(players done, total).
     """
+    rows = list(csv_rows)   # read them all first, so the total is known for progress
     players = []
-    for row in csv_rows:
+    for row in rows:
         # Column names must match the CSV header exactly
         p = Player(
             populi_id=row["Person Populi ID"],
@@ -470,8 +445,10 @@ def build_players(csv_rows, term_id):
         for c in PopuliPuller.GetTermScheduleFromPopuliID(p.populi_id, term_id):
             p.courses.append(Course.from_raw(c["name"], c["offering_id"], c["days"], c["start"], c["end"]))
         players.append(p)
-        # Progress line so a long run visibly makes progress (prints the whole CSV row as well as the name)
-        print(f"[{row}] {p.first} {p.last}: {len(p.courses)} courses", "Term ID: ", TERM_ID, flush=True)
+        # Progress line so a long run visibly makes progress
+        log(f"Player {len(players)} of {len(rows)}: {p.first} {p.last}, {len(p.courses)} meeting pattern(s)")
+        if progress:
+            progress(len(players), len(rows))
     return players
 
 def getPeople():
