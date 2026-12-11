@@ -22,8 +22,9 @@ import sys
 from pathlib import Path
 
 import PopuliPuller
+from PopuliPuller import log
 
-ROSTER_DIR = Path("RosterCSVs")
+ROSTER_DIR = PopuliPuller.APP_DIR / "RosterCSVs"   # next to the app, wherever it's launched from
 
 # The Populi custom field that holds a person's athletic team
 TEAM_FIELD_ID = "200018"
@@ -102,15 +103,21 @@ def save_roster(team, people):
     return final
 
 
-def update_rosters(team_names=None):
-    """Download and replace rosters. Returns {team: count or error message}."""
+def update_rosters(team_names=None, progress=None):
+    """Download and replace rosters. Returns {team: count or error message}.
+
+    progress: optional function called as progress(teams done, total, team name).
+    """
     names = team_names or list(TEAMS)
     unknown = [t for t in names if t not in TEAMS]
     if unknown:
         raise ValueError(f"Unknown team(s): {', '.join(unknown)}. Known: {', '.join(TEAMS)}")
 
     results = {}
-    for team in names:
+    for n, team in enumerate(names):
+        if progress:
+            progress(n, len(names), team)
+        log(f"Roster {n + 1} of {len(names)}: downloading {team}...")
         try:
             people = download_team(TEAMS[team])
         except Exception as e:
@@ -128,6 +135,9 @@ def update_rosters(team_names=None):
                              f"close it in Excel (or anything else that has it open) and run again")
             continue
         results[team] = len(people)
+        log(f"  {team}: saved {len(people)} players")
+    if progress:
+        progress(len(names), len(names), "")
     return results
 
 

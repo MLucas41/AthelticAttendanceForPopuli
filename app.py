@@ -28,7 +28,8 @@ from urllib.parse import quote
 import ConflictEmailGenerator as core
 import FormImport
 import attendanceUpdater as attendance
-from PopuliPuller import log
+import RefreshRosterCSVs as rosters
+from PopuliPuller import APP_DIR, log
 
 _Base = tk.Tk
 
@@ -66,6 +67,14 @@ class App(_Base):
         self.email_mode = tk.StringVar(master=self, value="drafts")   # a key of EMAIL_MODES
         self.updateAttendance = tk.BooleanVar(master=self, value=False)
         self._attendance_win = None
+        self._refreshing_rosters = False
+
+        # Occasional maintenance lives in a menu, out of the everyday flow
+        menubar = tk.Menu(self)
+        tools = tk.Menu(menubar, tearoff=False)
+        tools.add_command(label="Refresh team rosters (once a semester)...", command=self.refresh_rosters)
+        menubar.add_cascade(label="Tools", menu=tools)
+        self.config(menu=menubar)
 
         self._build_file_box()        # row 0
         self._build_manual_form()     # row 1
@@ -227,6 +236,63 @@ class App(_Base):
         self.trip_info.config(text="")
         self.drop.config(text="Click Browse to pick the .xlsx file")
         self._set_manual_state(True)
+
+    # --- rosters ----------------------------------------------------------
+
+    def refresh_rosters(self):
+        """Tools menu: download every team's full roster from Populi, replacing the files in RosterCSVs.
+
+        The full rosters change rarely, so this is only needed about once a semester.
+        (Who travels on a given trip comes from the Forms file, not these rosters.)
+        """
+        if self._refreshing_rosters:
+            return
+        if not messagebox.askyesno(
+            "Refresh team rosters",
+            f"Download the full rosters for all {len(rosters.TEAMS)} teams from Populi?\n\n"
+            f"This is only needed about once a semester, when teams change.\n"
+            f"It usually takes under a minute.",
+        ):
+            return
+        log("Rosters: refreshing all teams")
+        self._refreshing_rosters = True
+        self.go.config(state="disabled")
+        self.bar.config(value=0, maximum=1)
+        self.status.config(text="Refreshing rosters...")
+
+        def progress(done, total, team):
+            def show():
+                self.bar.config(maximum=total, value=done)
+                self.status.config(text=f"Refreshing rosters: {team} ({done + 1} of {total})..."
+                                   if team else "Rosters refreshed.")
+            self.after(0, show)
+
+        def work():
+            try:
+                result, error = rosters.update_rosters(progress=progress), None
+            except Exception as e:
+                result, error = None, e
+            self.after(0, self._rosters_done, result, error)
+        threading.Thread(target=work, daemon=True).start()
+
+    def _rosters_done(self, results, error):
+        self._refreshing_rosters = False
+        self.go.config(state="normal")
+        if error:
+            log(f"Rosters: failed: {error}")
+            self.status.config(text="Roster refresh failed.")
+            messagebox.showerror("Roster refresh failed", str(error))
+            return
+        core._player_cache.clear()      # schedules loaded from the old rosters are out of date
+        self.team.config(values=core.list_teams())
+        updated = [t for t, r in results.items() if isinstance(r, int)]
+        problems = [f"{t}: {r}" for t, r in results.items() if not isinstance(r, int)]
+        log(f"Rosters: {len(updated)} updated, {len(problems)} problem(s)")
+        self.status.config(text=f"Rosters refreshed: {len(updated)} of {len(results)} teams updated.")
+        msg = "\n".join(f"{t}: {results[t]} players" for t in updated)
+        if problems:
+            msg += "\n\nNot updated (the old roster was kept):\n" + "\n".join(problems)
+        messagebox.showinfo("Rosters refreshed", msg)
 
     def _set_manual_state(self, enabled):
         self.team.config(state="readonly" if enabled else "disabled")
@@ -701,4 +767,5 @@ def ensure_outlook_running():
 
 
 if __name__ == "__main__":
+    log(f"App started. Files are read from and saved to: {APP_DIR}")
     App().mainloop()

@@ -29,9 +29,10 @@ from dataclasses import dataclass
 from datetime import datetime
 
 import requests
-from dotenv import load_dotenv
 
-load_dotenv()
+# PopuliPuller loads the API keys from .env (next to the app) when imported,
+# and its log() also writes to AthleticAttendance.log.
+from PopuliPuller import log
 
 # ---------------------------------------------------------------------------
 # Configuration
@@ -101,11 +102,6 @@ class Update:
 # ---------------------------------------------------------------------------
 # API helpers
 # ---------------------------------------------------------------------------
-
-def log(message):
-    """Print a timestamped progress line to the console."""
-    print(f"[{datetime.now():%H:%M:%S}] {message}", flush=True)
-
 
 def print_progress(text, done=None, total=None):
     """Default progress reporter: just log the message. app.py passes one that also moves a progress bar."""
@@ -256,10 +252,16 @@ def plan_updates(courses, trip_start, trip_end, predicted=(), progress=print_pro
             return Update(session, **fields)
 
         try:
-            enrollment_id = _student_enrollments(c.person_id).get(c.offering_id)
+            # Sessions first: they're shared by every student in the course, so usually already loaded
             meetings = _course_meetings(c.offering_id)
+            # Populi's own sessions that overlap the trip: these are what get marked
+            in_trip = [(s, e, mid) for s, e, mid in meetings if s < trip_end and e > trip_start]
+            if not in_trip and not predicted_here:
+                log(f"  {c.course_name}: no class during the trip, skipping")
+                continue
+            enrollment_id = _student_enrollments(c.person_id).get(c.offering_id)
             current = {}
-            if enrollment_id is not None:
+            if enrollment_id is not None and in_trip:
                 current = _attendance(c.offering_id, _student_path(c.person_id, enrollment_id))
         except Exception as e:
             for g in predicted_here or [None]:
@@ -273,8 +275,6 @@ def plan_updates(courses, trip_start, trip_end, predicted=(), progress=print_pro
                                    detail="student not enrolled in this course in the sandbox"))
             continue
 
-        # Populi's own sessions that overlap the trip: these are what get marked
-        in_trip = [(s, e, mid) for s, e, mid in meetings if s < trip_end and e > trip_start]
         predicted_starts = {g.start.replace(second=0, microsecond=0) for g in predicted_here}
         for s, _e, mid in in_trip:
             u = row(s, meeting_id=mid, enrollment_id=enrollment_id, before=current.get(mid, ""))

@@ -25,3 +25,7 @@ Thumbs.db
 # Logs and output
 *.log
 output/
+
+# PyInstaller build output (rebuild with: uv run pyinstaller AthleticAttendance.spec)
+build/
+dist/

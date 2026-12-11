@@ -21,19 +21,28 @@ import PopuliPuller
 from PopuliPuller import log
 import win32com.client
 import time as timely
-from dotenv import load_dotenv
 from datetime import datetime, timedelta, time, date
 from dataclasses import dataclass, field
 from collections import defaultdict
+from functools import lru_cache
 from pathlib import Path
 
-# Load the API key from the .env file into environment variables
-load_dotenv()
+# (The API keys are loaded from .env by PopuliPuller when it's imported.)
 
 URL = "https://corban.populiweb.com/api2/"         # Populi API base URL
-TERM_ID = PopuliPuller.getTermID("Current Term")      # Populi's numeric ID for the term being checked
 
-ROSTER_DIR = Path("RosterCSVs")
+
+@lru_cache(maxsize=None)
+def term_id():
+    """Populi's numeric ID for the current term.
+
+    Looked up the first time it's needed rather than when the app starts, so
+    the window opens quickly and still opens without internet or with a bad key.
+    """
+    return PopuliPuller.getTermID("Current Term")
+
+
+ROSTER_DIR = PopuliPuller.APP_DIR / "RosterCSVs"   # next to the app, wherever it's launched from
 _player_cache = {}
 
 # Courses that are never reported to professors (everyone takes them, so they'd add noise).
@@ -112,7 +121,7 @@ def load_players(team, progress=None):
     """progress: optional function called as progress(players done, total) while schedules load."""
     if team not in _player_cache:
         with open(ROSTER_DIR / f"{team}.csv", newline="", encoding="utf-8-sig") as f:
-            _player_cache[team] = build_players(csv.DictReader(f), TERM_ID, progress)
+            _player_cache[team] = build_players(csv.DictReader(f), term_id(), progress)
     return _player_cache[team]
 
 def load_players_from_trip(trip, progress=None):
@@ -122,7 +131,7 @@ def load_players_from_trip(trip, progress=None):
         pid = entry["id"]
         if pid not in _players_by_id:
             p = Player(populi_id=pid, first=entry["first"], last=entry["last"])
-            for c in PopuliPuller.GetTermScheduleFromPopuliID(pid, TERM_ID):
+            for c in PopuliPuller.GetTermScheduleFromPopuliID(pid, term_id()):
                 p.courses.append(Course.from_raw(c["name"], c["offering_id"], c["days"], c["start"], c["end"]))
             _players_by_id[pid] = p
         players.append(_players_by_id[pid])
@@ -193,7 +202,7 @@ def build_drafts(players, trip_start, trip_end, team=None):
     # Group the conflicts by professor email
     groups = {}   # key -> {"faculty": dict, "courses": [(course_name, students), ...]}
     for offering_id, info in conflicts.items():
-        faculty = PopuliPuller.get_faculty(offering_id, TERM_ID)
+        faculty = PopuliPuller.get_faculty(offering_id, term_id())
         email = (faculty.get("email") or "").strip().lower()
         # No email: keep each course separate so none get merged under a blank address
         key = email or f"no-email-{offering_id}"
@@ -456,7 +465,7 @@ def getPeople():
     # utf-8-sig strips the invisible marker some exports add to the start of the file
     with open("RosterCSVs/Baseball.csv", newline="", encoding="utf-8-sig") as f:
         reader = csv.DictReader(f)   # each row becomes a dict keyed by the column headers
-        players = build_players(reader, TERM_ID)
+        players = build_players(reader, term_id())
 
     return players
 
@@ -478,7 +487,7 @@ def main():
     missing = []   # sections where Populi has no professor email
     # Print one email draft per section, in alphabetical order by course name
     for offering_id, info in sorted(conflicts.items(), key=lambda kv: kv[1]["name"]):
-        faculty = PopuliPuller.get_faculty(offering_id, TERM_ID)
+        faculty = PopuliPuller.get_faculty(offering_id, term_id())
         if not faculty.get("email"):
             missing.append(info["name"])
         print(build_email(info["name"], info["students"], trip_start, trip_end, faculty))

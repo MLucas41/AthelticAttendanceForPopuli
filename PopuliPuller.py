@@ -17,19 +17,38 @@ Terminology:
 
 import requests
 import os
+import sys
 import time
 import json
-from datetime import datetime
+from datetime import date, datetime
 from dotenv import load_dotenv
 from functools import lru_cache
 from pathlib import Path
 
-load_dotenv()  # Load the API key from the .env file into environment variables
+# The folder the app's files live in (.env, RosterCSVs, caches, log): next to the
+# .exe when packaged with PyInstaller, otherwise next to this script. Using this
+# instead of the current folder means a desktop shortcut can't break anything.
+APP_DIR = Path(sys.executable).parent if getattr(sys, "frozen", False) else Path(__file__).parent
+
+load_dotenv(APP_DIR / ".env")  # Load the API keys from the .env file into environment variables
+
+# Every log line is also saved here (the packaged .exe has no console window).
+# The file starts fresh each run. It contains student names: keep it private.
+LOG_FILE = APP_DIR / "AthleticAttendance.log"
+_log_started = False
 
 
 def log(message):
-    """Print a timestamped progress line to the console, so you can follow what the program is doing."""
-    print(f"[{datetime.now():%H:%M:%S}] {message}", flush=True)
+    """Print a timestamped progress line and add it to AthleticAttendance.log."""
+    global _log_started
+    line = f"[{datetime.now():%H:%M:%S}] {message}"
+    print(line, flush=True)
+    try:
+        with open(LOG_FILE, "a" if _log_started else "w", encoding="utf-8") as f:
+            f.write(line + "\n")
+        _log_started = True
+    except OSError:
+        pass   # logging must never stop the app
 
 # ---------------------------------------------------------------------------
 # Configuration
@@ -44,8 +63,14 @@ def log(message):
 url = "https://corban.populiweb.com/api2/"  # Corban's Populi API base URL
 api_key = os.getenv("API_KEY")              # Read from .env so the key never lives in the code
 
-# Cache of course meeting times, saved next to this script so it persists between runs
-CACHE_FILE = Path(__file__).with_name("course_meetings.json")
+# Cache of course meeting times, saved next to the app so it persists between runs.
+# Each course is re-checked after MEETINGS_MAX_AGE_DAYS, so time changes are picked up.
+CACHE_FILE = APP_DIR / "course_meetings.json"
+MEETINGS_MAX_AGE_DAYS = 7
+
+# The term's full course list (with instructor info), saved so it's downloaded
+# at most once a day instead of on every launch.
+TERM_CACHE_FILE = APP_DIR / "term_courses.json"
 
 # In-memory lookup of instructor info, filled while the term's course list is downloaded.
 # Shape: {offering_id: {"name": ..., "last_name": ..., "email": ..., "other_emails": ...}}
@@ -60,34 +85,38 @@ headers = {
 # Meeting-time cache (saved to disk)
 # ---------------------------------------------------------------------------
 
-def _load_cache():
-    """Load the saved meeting-times cache from disk.
-
-    Returns an empty dict if the file doesn't exist yet or is unreadable,
-    so the script just rebuilds the cache from the API.
-    """
-    if CACHE_FILE.exists():
+def _read_json(path):
+    """Load a saved JSON file. Returns {} if it doesn't exist yet or is unreadable."""
+    if path.exists():
         try:
-            with open(CACHE_FILE, encoding="utf-8") as f:
+            with open(path, encoding="utf-8") as f:
                 return json.load(f)
-        except json.JSONDecodeError:
-            print("course_meetings.json was corrupt, starting fresh")
+        except (json.JSONDecodeError, OSError):
+            log(f"{path.name} was unreadable, starting fresh")
     return {}
 
+def _write_json(path, data):
+    """Save data as JSON.
+
+    Writes to a temp file first and then swaps it in, so closing the app
+    in the middle of a save can't leave a half-written (corrupt) file.
+    """
+    tmp = path.with_suffix(".tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f)
+    tmp.replace(path)
+
 # Loaded once when the module is imported.
-# Shape: {"<offering_id as string>": [meeting dict, ...]}
-_meetings_cache = _load_cache()
+# Shape: {"<offering_id as string>": {"saved": "YYYY-MM-DD", "entries": [meeting dict, ...]}}
+_meetings_cache = _read_json(CACHE_FILE)
 
 def _save_cache():
-    """Write the meeting-times cache to disk.
+    """Write the meeting-times cache to disk."""
+    _write_json(CACHE_FILE, _meetings_cache)
 
-    Writes to a temp file first and then swaps it in, so pressing Ctrl+C
-    in the middle of a save can't leave a half-written (corrupt) cache file.
-    """
-    tmp = CACHE_FILE.with_suffix(".tmp")
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(_meetings_cache, f)
-    tmp.replace(CACHE_FILE)
+def _age_days(saved):
+    """Days since a "YYYY-MM-DD" date."""
+    return (date.today() - date.fromisoformat(saved)).days
 
 
 # ---------------------------------------------------------------------------
@@ -125,12 +154,21 @@ def _get_term_offering_ids(term_id):
     course's primary instructor info into the _faculty dict, so instructor
     emails come at no extra API cost.
 
-    Cached with lru_cache, so the download happens once per run per term.
+    Saved to term_courses.json, so the download happens at most once a day;
+    lru_cache then keeps it in memory for the rest of the run.
     Returns a frozenset (immutable, and fast to check membership in).
     """
+    saved = _read_json(TERM_CACHE_FILE)
+    if saved.get("term_id") == term_id and saved.get("saved") == date.today().isoformat():
+        for oid, info in saved.get("faculty", {}).items():
+            _faculty[int(oid)] = info
+        log(f"Course list for term {term_id}: using today's saved copy "
+            f"({len(saved.get('faculty', {}))} course sections)")
+        return frozenset(int(oid) for oid in saved.get("faculty", {}))
+
     ids = set()
     page = 1
-    log(f"Downloading the course list for term {term_id} (once per run)...")
+    log(f"Downloading the course list for term {term_id} (once a day)...")
 
     while True:
         result = _get(f"academicterms/{term_id}/courseofferings", json={"page": page})
@@ -147,6 +185,11 @@ def _get_term_offering_ids(term_id):
             }
         if not result.get("has_more", False):  # last page reached
             log(f"Course list done: {len(ids)} course sections in {page} page(s)")
+            _write_json(TERM_CACHE_FILE, {
+                "term_id": term_id,
+                "saved": date.today().isoformat(),
+                "faculty": {str(oid): _faculty[oid] for oid in ids},
+            })
             return frozenset(ids)
         page += 1
 
@@ -174,12 +217,18 @@ def _get_course_meetings(offering_id):
     single entry where days/start/end are None.
 
     Checks the on-disk cache first, and only calls the API for courses it
-    hasn't seen. The cache is saved after each new course, so an interrupted
-    run keeps its progress.
+    hasn't seen, or last checked more than MEETINGS_MAX_AGE_DAYS ago. The cache
+    is saved after each course, so an interrupted run keeps its progress.
     """
     key = str(offering_id)  # JSON file keys are always strings
-    if key not in _meetings_cache:
-        log(f"  Course {offering_id} is not cached yet, fetching its name and meeting times")
+    cached = _meetings_cache.get(key)
+    if isinstance(cached, list):
+        # Saved by an older version (no date): count it as checked today
+        cached = _meetings_cache[key] = {"saved": date.today().isoformat(), "entries": cached}
+
+    if cached is None or _age_days(cached["saved"]) > MEETINGS_MAX_AGE_DAYS:
+        reason = "not cached yet" if cached is None else f"last checked {_age_days(cached['saved'])} days ago"
+        log(f"  Course {offering_id}: {reason}, fetching its name and meeting times")
         # Two requests per new course: one for the name, one for the meeting times
         name = _get(f"courseofferings/{offering_id}")["catalog_courses"][0]["name"]
         meetings = _get(f"courseofferings/{offering_id}/meetingtimes").get("data", [])
@@ -192,9 +241,9 @@ def _get_course_meetings(offering_id):
                  "start": m["start_time"], "end": m["end_time"]}
                 for m in meetings
             ]
-        _meetings_cache[key] = entries
+        _meetings_cache[key] = {"saved": date.today().isoformat(), "entries": entries}
         _save_cache()  # saved as you go, so an interrupted run keeps its progress
-    return _meetings_cache[key]
+    return _meetings_cache[key]["entries"]
 
 
 # ---------------------------------------------------------------------------
