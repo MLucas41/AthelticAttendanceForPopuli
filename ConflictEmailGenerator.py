@@ -471,7 +471,7 @@ def build_players(csv_rows, term_id):
             p.courses.append(Course.from_raw(c["name"], c["offering_id"], c["days"], c["start"], c["end"]))
         players.append(p)
         # Progress line so a long run visibly makes progress (prints the whole CSV row as well as the name)
-        print(f"[{row}] {p.first} {p.last}: {len(p.courses)} courses", flush=True)
+        print(f"[{row}] {p.first} {p.last}: {len(p.courses)} courses", "Term ID: ", TERM_ID, flush=True)
     return players
 
 def getPeople():

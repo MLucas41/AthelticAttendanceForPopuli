@@ -1,4 +1,8 @@
 """
+Important numbers:
+
+TERM_ID for Fall 2026: 287408
+
 app.py
 
 Window for generating professor emails about athletes' trip absences.
